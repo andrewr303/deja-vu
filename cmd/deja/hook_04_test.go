@@ -21,6 +21,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -527,6 +529,65 @@ func TestHookRefreshDoesNotRecurse(t *testing.T) {
 
 	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
 		t.Errorf("a refresher asked for a refresh: %v", err)
+	}
+}
+
+func TestRequestHookRefreshConcurrentDedups(t *testing.T) {
+	if _, alive, known := processStart(os.Getpid()); !known || !alive {
+		t.Skip("this platform cannot name a process")
+	}
+	tmp := hermeticEnv(t)
+	t.Setenv("DEJA_HOOK_REFRESH", "")
+	dir := filepath.Join(tmp, "index.db")
+
+	var spawns atomic.Int32
+	saved := startRefresher
+	startRefresher = func(*exec.Cmd) (int, error) {
+		spawns.Add(1)
+		time.Sleep(10 * time.Millisecond)
+		return os.Getpid(), nil
+	}
+	t.Cleanup(func() { startRefresher = saved })
+
+	for round := range 5 {
+		spawns.Store(0)
+		cwd := filepath.Join(tmp, fmt.Sprintf("work-%d", round))
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		for range 16 {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				requestHookRefresh(dir, cwd)
+			}()
+		}
+		close(start)
+		wg.Wait()
+		if got := spawns.Load(); got != 1 {
+			t.Fatalf("round %d: concurrent requestHookRefresh spawned %d times, want 1", round, got)
+		}
+	}
+}
+
+func TestRunHookRefreshCleansSentinelOnEnsureFailure(t *testing.T) {
+	tmp := hermeticEnv(t)
+	badDir := filepath.Join(tmp, "not-a-dir")
+	if err := os.WriteFile(badDir, []byte("file"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cwd := filepath.Join(tmp, "work")
+	t.Setenv("CLAUDE_PROJECT_DIR", cwd)
+
+	sentinel := hookCachePath(badDir, cwd) + ".refreshing"
+	if err := os.WriteFile(sentinel, []byte("123\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	runHookRefresh(badDir)
+
+	if _, err := os.Stat(sentinel); !os.IsNotExist(err) {
+		t.Fatalf("expected sentinel %s to be removed when index.Ensure fails, stat err=%v", sentinel, err)
 	}
 }
 
